@@ -28,6 +28,53 @@ from typing import cast
 from .utils import *
 from . import datamodel, ordered_set, flex
 
+def _clear_false_sharp_edges(md, norms):
+	"""Clear sharp edges falsely marked by normals_split_custom_set due to floating-point imprecision in normals."""
+	sharp_attr = md.attributes.get("sharp_edge")
+	if not sharp_attr:
+		return
+
+	# Build map: edge_key -> {vertex_index: [loop_indices]}
+	edge_vert_loops = collections.defaultdict(lambda: collections.defaultdict(list))
+	for poly in md.polygons:
+		for i in range(poly.loop_total):
+			li_a = poly.loop_start + i
+			li_b = poly.loop_start + (i + 1) % poly.loop_total
+			va = md.loops[li_a].vertex_index
+			vb = md.loops[li_b].vertex_index
+			edge_key = (min(va, vb), max(va, vb))
+			edge_vert_loops[edge_key][va].append(li_a)
+			edge_vert_loops[edge_key][vb].append(li_b)
+
+	threshold = 0.9999  # cos(~0.8 degrees)
+
+	for edge_idx, edge in enumerate(md.edges):
+		if not sharp_attr.data[edge_idx].value:
+			continue
+
+		verts = edge.vertices
+		edge_key = (min(verts[0], verts[1]), max(verts[0], verts[1]))
+		vert_loops = edge_vert_loops.get(edge_key)
+		if not vert_loops:
+			continue
+
+		is_truly_sharp = False
+		for loop_list in vert_loops.values():
+			if len(loop_list) < 2:
+				continue
+			ref = norms[loop_list[0]]
+			for li in loop_list[1:]:
+				n = norms[li]
+				dot = ref[0] * n[0] + ref[1] * n[1] + ref[2] * n[2]
+				if dot < threshold:
+					is_truly_sharp = True
+					break
+			if is_truly_sharp:
+				break
+
+		if not is_truly_sharp:
+			sharp_attr.data[edge_idx].value = False
+
 class SmdImporter(bpy.types.Operator, Logger):
 	bl_idname = "import_scene.smd"
 	bl_label = get_id("importer_title")
@@ -780,6 +827,7 @@ class SmdImporter(bpy.types.Operator, Logger):
 			smd.m.show_wire = smd.jobType == PHYS
 
 			md.normals_split_custom_set(norms)
+			_clear_false_sharp_edges(md, norms)
 
 			if smd.upAxis == 'Y':
 				md.transform(rx90)
@@ -1587,9 +1635,11 @@ class SmdImporter(bpy.types.Operator, Logger):
 
 					# Normals
 					normalsLayer = ob.data.attributes[normalsLayerName]
-					ob.data.normals_split_custom_set([value.vector for value in normalsLayer.data])
+					dmx_norms = [tuple(value.vector) for value in normalsLayer.data]
+					ob.data.normals_split_custom_set(dmx_norms)
 					del normalsLayer
 					ob.data.attributes.remove(ob.data.attributes[normalsLayerName])
+					_clear_false_sharp_edges(ob.data, dmx_norms)
 
 					# Stereo balance
 					if keywords['balance'] in DmeVertexData["vertexFormat"]:
